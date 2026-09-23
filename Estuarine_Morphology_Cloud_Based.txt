@@ -1,0 +1,933 @@
+// -----------------------------------------------------------------------------
+//    Estuarine Morphology Cloud Based
+//    Arcelia Portilla
+// -----------------------------------------------------------------------------
+
+var aoi = Wesch; //alterar a geometria
+//var talwegAsset = 'projects/cassie-ufsc/assets/Pontos_Linha_Babi'; //alterar para o arquivo vetorial do canal 
+var talwegAsset = 'projects/cassie-ufsc/assets/Weschs';
+// -----------------------------------------------------------------------------
+// 1. PARÂMETROS DO MODELO: equivalentes às variáveis de entrada do Python
+// -----------------------------------------------------------------------------
+var params = {
+  spacing: 200,              // dist: espaçamento entre perfis (m)
+  T: 12.4167,                  // T: período de maré (h)
+  amp_m: 1.88,               // amp_m: amplitude na boca (m)
+  amp_r: 2.5,               // amp_r: amplitude no limite fluvial (m)
+  w_r2: 50,                 // w_r2: largura fluvial no limite de maré (m)
+  q_r: 1060,                 // q_r: vazão fluvial (m3 s-1), entrada manual
+  s_m: 1.5,                  // s_m: fator de forma na boca
+  s_r: 2,                  // s_r: fator de forma no rio
+  depth_measured: 1,         // Measured_depth: 1=usar profundidades medidas
+  depth_mouth: 30,           // h_m_measured (m)
+  depth_river: 10,            // h_r_measured (m)
+  r_and_z: 0,                // 1 = r manual e z manual; 0 = r=0.50 e z automático
+  r_manual: 0.50,            // r_list: [0.01, 0.05, 0.10, 0.25, 0.50],
+  z_manual: 0.8,             //parametro z manual
+  hypsometry_nodes: 101,     // discretização transversal; Python usa 1 m
+  half_width_transect: 4000,  
+  mouth_salinity: 35,        // S_m (ppt)
+  S_r: 2,                  // S_r (ppt)
+  rho_0: 1025,
+  rho_1: 1000,
+  g: 9.81,
+};
+
+// ---------------- SELEÇÃO DA MISSÃO ----------------
+// Opções: 'S2' | 'L5' | 'L7' | 'L8' | 'L9'
+var MISSION = 'L5';
+
+// ---------------- CONTROLE DE DATAS ------------------
+// USE_MANUAL_DATES = false → últimos 2 anos disponíveis da missão
+// USE_MANUAL_DATES = true  → usar MANUAL_START e MANUAL_END
+//nota: para L7, ao usar o modo automático (false) para selecionar os dois últimos anos do intervalo, pode ocorrer erro. Informe manualmente anos sem erros.
+
+var USE_MANUAL_DATES = true;
+var MANUAL_START = '2010-05-05';
+var MANUAL_END   = '2012-05-05';
+
+var INTERVAL_YEARS = 2;   // janela temporal automática
+var CLOUD_MAX      = 10;  // % de nuvems máximo
+var SCALE          = 10;  // escala para Otsu (m)
+
+// Intervalos reais de disponibilidade de cada missão
+var MISSION_RANGES = {
+  'S2': {start: '2015-06-23', end: null},
+  'L5': {start: '1984-03-01', end: '2012-05-05'},
+  'L7': {start: '1999-04-15', end: null},
+  'L8': {start: '2013-04-11', end: null},
+  'L9': {start: '2021-10-31', end: null}
+};
+
+// Informações técnicas por missão (ID da coleção + bandas nativas)
+var MISSION_INFO = {
+  'S2': {id: 'COPERNICUS/S2_SR_HARMONIZED', sensor: 'S2',
+         bands: {red:'B4', green:'B3', blue:'B2', nir:'B8', swir:'B11'}},
+  'L5': {id: 'LANDSAT/LT05/C02/T1_L2', sensor: 'L5',
+         bands: {red:'SR_B3', green:'SR_B2', blue:'SR_B1', nir:'SR_B4', swir:'SR_B5'}},
+  'L7': {id: 'LANDSAT/LE07/C02/T1_L2', sensor: 'L7',
+         bands: {red:'SR_B3', green:'SR_B2', blue:'SR_B1', nir:'SR_B4', swir:'SR_B5'}},
+  'L8': {id: 'LANDSAT/LC08/C02/T1_L2', sensor: 'L8',
+         bands: {red:'SR_B4', green:'SR_B3', blue:'SR_B2', nir:'SR_B5', swir:'SR_B6'}},
+  'L9': {id: 'LANDSAT/LC09/C02/T1_L2', sensor: 'L9',
+         bands: {red:'SR_B4', green:'SR_B3', blue:'SR_B2', nir:'SR_B5', swir:'SR_B6'}}
+};
+
+// =============================================================================
+// 1. CÁLCULO AUTOMÁTICO DAS DATAS
+// =============================================================================
+var range      = MISSION_RANGES[MISSION];
+var availStart = ee.Date(range.start);
+var availEnd   = range.end ? ee.Date(range.end) : ee.Date(Date.now());
+
+var dates;
+if (USE_MANUAL_DATES) {
+  dates = {start: ee.Date(MANUAL_START), end: ee.Date(MANUAL_END)};
+} else {
+  var endCalc   = availEnd;
+  var startCalc = endCalc.advance(-INTERVAL_YEARS, 'year');
+  // Ajustar se estiver fora do intervalo disponível
+  startCalc = ee.Date(ee.Algorithms.If(
+    startCalc.millis().lt(availStart.millis()),
+    availStart,
+    startCalc
+  ));
+  dates = {start: startCalc, end: endCalc};
+}
+
+print('Missão selecionada :', MISSION);
+print('Intervalo disponível    :', range.start, '→', range.end || 'hoje');
+print('Data inicial utilizada  :', dates.start.format('YYYY-MM-dd'));
+print('Data final utilizada     :', dates.end.format('YYYY-MM-dd'));
+
+// =============================================================================
+// 2. FUNÇÕES DE MÁSCARAS DE NUVENS
+// =============================================================================
+function maskS2(image) {
+  var scl   = image.select('SCL');
+  var clear = scl.neq(3).and(scl.neq(8)).and(scl.neq(9)).and(scl.neq(10));
+  return image.select(['B2','B3','B4','B8','B11','SCL']).updateMask(clear);
+}
+
+function maskLandsat(image) {
+  var qa = image.select('QA_PIXEL');
+  var mask = qa.bitwiseAnd(1 << 4).eq(0)   // sombra de nuvem
+    .and(qa.bitwiseAnd(1 << 3).eq(0))      // nuvem
+    .and(qa.bitwiseAnd(1 << 2).eq(0));     // cirrus
+  return image.updateMask(mask);
+}
+
+function scaleLandsat(image) {
+  var optical = image.select('SR_B.').multiply(0.0000275).add(-0.2);
+  return image.addBands(optical, null, true);
+}
+
+// =============================================================================
+// 3. OTSU
+// =============================================================================
+function otsuThreshold(image, band, region, scale) {
+  var histogram = image.select(band).reduceRegion({
+    reducer: ee.Reducer.histogram(255, 0.01),
+    geometry: region,
+    scale: scale,
+    maxPixels: 1e13
+  });
+
+  var histDict    = ee.Dictionary(histogram.get(band));
+  var bucketMeans = ee.List(histDict.get('bucketMeans'));
+  var bucketCounts= ee.List(histDict.get('histogram'));
+
+  var totalCount  = ee.Number(bucketCounts.reduce(ee.Reducer.sum()));
+  var totalSum    = bucketMeans.zip(bucketCounts)
+    .map(function(arr) {
+      arr = ee.List(arr);
+      return ee.Number(arr.get(0)).multiply(ee.Number(arr.get(1)));
+    })
+    .reduce(ee.Reducer.sum());
+
+  var otsuResult = bucketMeans.zip(bucketCounts).iterate(function(current, previous) {
+    var curr  = ee.List(current);
+    var mean  = ee.Number(curr.get(0));
+    var count = ee.Number(curr.get(1));
+
+    var prev       = ee.Dictionary(previous);
+    var bestThresh = ee.Number(prev.get('bestThresh'));
+    var bestVar    = ee.Number(prev.get('bestVar'));
+    var sumB       = ee.Number(prev.get('sumB'));
+    var countB     = ee.Number(prev.get('countB'));
+    var totalSum   = ee.Number(prev.get('totalSum'));
+    var totalCount = ee.Number(prev.get('totalCount'));
+
+    var newCountB = countB.add(count);
+    var newSumB   = sumB.add(mean.multiply(count));
+    var newSumF   = totalSum.subtract(newSumB);
+    var newCountF = totalCount.subtract(newCountB);
+
+    var varBetween = ee.Number(ee.Algorithms.If(
+      newCountB.gt(0).and(newCountF.gt(0)),
+      newCountB.multiply(newCountF).multiply(
+        newSumB.divide(newCountB).subtract(newSumF.divide(newCountF)).pow(2)
+      ),
+      -1
+    ));
+
+    var condition = varBetween.gt(bestVar);
+
+    return ee.Dictionary({
+      bestThresh: ee.Algorithms.If(condition, mean, bestThresh),
+      bestVar:    ee.Algorithms.If(condition, varBetween, bestVar),
+      sumB:       newSumB,
+      countB:     newCountB,
+      totalSum:   totalSum,
+      totalCount: totalCount
+    });
+  }, ee.Dictionary({
+    bestThresh: -999, bestVar: -1,
+    sumB: 0, countB: 0,
+    totalSum: totalSum, totalCount: totalCount
+  }));
+
+  return ee.Number(ee.Dictionary(otsuResult).get('bestThresh'));
+}
+
+// =============================================================================
+// 4. CONSTRUIR A COLEÇÃO CONFORME A MISSÃO
+// =============================================================================
+var s2;
+
+if (MISSION === 'S2') {
+  s2 = ee.ImageCollection('COPERNICUS/S2_SR_HARMONIZED')
+    .filterBounds(aoi)
+    .filterDate(dates.start, dates.end)
+    .filter(ee.Filter.lt('CLOUDY_PIXEL_PERCENTAGE', CLOUD_MAX))
+    .map(maskS2);
+} else {
+  var info = MISSION_INFO[MISSION];
+  s2 = ee.ImageCollection(info.id)
+    .filterBounds(aoi)
+    .filterDate(dates.start, dates.end)
+    .filter(ee.Filter.lt('CLOUD_COVER', CLOUD_MAX))
+    .map(maskLandsat)
+    .map(scaleLandsat)
+    .map(function(img) {
+      return img.select(
+        [info.bands.red, info.bands.green, info.bands.blue, info.bands.nir, info.bands.swir],
+        ['Red','Green','Blue','Nir','Swir1']
+      );
+    });
+}
+
+print('Coleção filtrada (' + MISSION + '):', s2);
+
+// =============================================================================
+// 5. COMPÓSITO DA MEDIANA E MÁSCARA DE ÁGUA (MNDWI + OTSU)
+// =============================================================================
+var composite = s2.median().clip(aoi);
+print('Compósito da mediana:', composite);
+
+// MNDWI conforme a nomenclatura das bandas
+var mndwi;
+if (MISSION === 'S2') {
+  mndwi = composite.normalizedDifference(['B3','B11']).rename('MNDWI');
+} else {
+  mndwi = composite.normalizedDifference(['Green','Swir1']).rename('MNDWI');
+}
+
+var umbralOtsu = otsuThreshold(mndwi, 'MNDWI', aoi, SCALE);
+print('Limiar de Otsu (' + MISSION + '):', umbralOtsu);
+
+// Máscara bruta de água + morfologia
+var waterMask = mndwi.gt(umbralOtsu)
+  .clip(aoi)
+  .focal_max(3)
+  .focal_min(3)
+  .rename('waterMask');
+
+// Limpeza fina adicional (opcional, presente no seu script)
+waterMask = waterMask.focal_max(1).focal_min(1);
+
+// =============================================================================
+// 6. VISUALIZAÇÃO
+// =============================================================================
+var visRGB = MISSION === 'S2'
+  ? {bands:['B4','B3','B2'], min:0, max:3000}
+  : {bands:['Red','Green','Blue'], min:0, max:0.3};
+
+Map.centerObject(aoi, 10);
+Map.addLayer(composite, visRGB, 'Compósito da mediana (' + MISSION + ')');
+Map.addLayer(mndwi,    {min:-1, max:1, palette:['blue','white','brown']}, 'MNDWI');
+Map.addLayer(waterMask.selfMask(), {palette:['blue']}, 'Agua (MNDWI + Otsu)');
+Map.addLayer(aoi, {}, 'AOI', false);
+
+
+
+
+
+//canal principal geometria
+var REVERSE_GEOMETRY = false;  // true, interruptor para caso a geometria tivese um ordem tipo nodo 1 e rio e nodo n e oceano usa reverse
+
+var talwegPoints = ee.FeatureCollection(talwegAsset).sort('Nodos');//atributos da sua tabela: altere ID_1 conforme necessário
+// É realizado no cliente apenas para construir perpendiculares a uma linha
+// irregular. Mantenha o ativo com um número razoável de vértices. //  
+var talwegCoords = talwegPoints.geometry()
+    .coordinates()
+    .getInfo()
+    .map(function(c) {
+      return [c[0], c[1]];
+    });
+
+if (REVERSE_GEOMETRY) {
+  talwegCoords.reverse();
+}
+//var talwegCoords = talwegPoints.geometry().coordinates().getInfo()
+//  .map(function(c) { return [c[0], c[1]]; });
+function distanceMeters(a, b) {
+  var latitude = ((a[1] + b[1]) / 2) * Math.PI / 180;
+  var dx = (b[0] - a[0]) * 111320 * Math.cos(latitude);
+  var dy = (b[1] - a[1]) * 111320;
+  return Math.sqrt(dx * dx + dy * dy);
+}
+
+function regularizeLine(coords, spacing) {
+  var segments = [], total = 0, i;
+  for (i = 0; i < coords.length - 1; i++) {
+    var length = distanceMeters(coords[i], coords[i + 1]);
+    if (length > 0) {
+      segments.push({start: coords[i], end: coords[i + 1], startDist: total, length: length});
+      total += length;
+    }
+  }
+  var points = [], segmentIndex = 0;
+  for (var target = 0; target <= total; target += spacing) {
+    while (segmentIndex < segments.length - 1 &&
+           target > segments[segmentIndex].startDist + segments[segmentIndex].length) {
+      segmentIndex++;
+    }
+    var segment = segments[segmentIndex];
+    var fraction = (target - segment.startDist) / segment.length;
+    points.push([
+      segment.start[0] + (segment.end[0] - segment.start[0]) * fraction,
+      segment.start[1] + (segment.end[1] - segment.start[1]) * fraction
+    ]);
+  }
+  var last = coords[coords.length - 1];
+  var previous = points[points.length - 1];
+  if (previous[0] !== last[0] || previous[1] !== last[1]) points.push(last);
+  return {points: points, length: total};
+}
+
+var sampled = regularizeLine(talwegCoords, params.spacing);
+var profilePoints = sampled.points;
+var totalLengthM = ee.Number(sampled.length);
+var talwegLine = ee.Geometry.LineString(talwegCoords);
+
+function makeTransect(point, index, points) {
+  var previous = points[Math.max(0, index - 1)];
+  var next = points[Math.min(points.length - 1, index + 1)];
+  var angle = Math.atan2(next[1] - previous[1], next[0] - previous[0]) + Math.PI / 2;
+  var metresPerLon = 111320 * Math.cos(point[1] * Math.PI / 180);
+  var dx = params.half_width_transect * Math.cos(angle) / metresPerLon;
+  var dy = params.half_width_transect * Math.sin(angle) / 111320;
+  return ee.Geometry.LineString([
+    [point[0] - dx, point[1] - dy], point, [point[0] + dx, point[1] + dy]
+  ]);
+}
+
+var transectasFc = ee.FeatureCollection(profilePoints.map(function(point, index) {
+  return ee.Feature(makeTransect(point, index, profilePoints), {
+    Transecto_ID: index + 1,
+    Distancia_da_Boca_m: index * params.spacing,
+    Comprimento_m: params.half_width_transect * 2
+  });
+}));
+
+// A contagem dentro de um buffer de 5 m equivale ao comprimento molhado do
+// transecto: área / (2*buffer) = comprimento. É limitado a 1 m para evitar divisão por zero.
+function estimateWidth(transect) {
+  var count = ee.Dictionary(waterMask.selfMask().reduceRegion({
+    reducer: ee.Reducer.count(), geometry: transect.buffer(5), scale: 10,
+    maxPixels: 1e9, bestEffort: true
+  })).get('waterMask', 0);
+  return ee.Number(count).multiply(10).max(1);
+}
+
+var perfilBase = ee.FeatureCollection(profilePoints.map(function(point, index) {
+  var width = estimateWidth(makeTransect(point, index, profilePoints));
+  return ee.Feature(ee.Geometry.Point(point), {
+    Transecto_ID: index + 1,
+    Distancia_da_Boca_m: index * params.spacing,
+    Distancia_km: index * params.spacing / 1000,
+    Largura_m: width
+  });
+})).sort('Transecto_ID');
+
+// -----------------------------------------------------------------------------
+// 3. CÁLCULOS LEUVEN: mesma sequência do Python
+// -----------------------------------------------------------------------------
+var nPoints = perfilBase.size();
+var spacingEe = ee.Number(params.spacing);
+var halfTide = ee.Number(params.T).multiply(3600).multiply(0.5);
+var qRiver = ee.Number(params.q_r);
+var widths = ee.List(perfilBase.aggregate_array('Largura_m'));
+var twoPercent = nPoints.multiply(0.02).round().max(1);
+var wMouth = ee.Number(widths.get(0));
+var wRiver = ee.Number(widths.slice(nPoints.subtract(twoPercent)).reduce(ee.Reducer.min())).max(1);
+var convergenceLength = totalLengthM.multiply(-1).divide(wRiver.divide(wMouth).log());
+
+var ampList = ee.List.sequence(0, nPoints.subtract(1)).map(function(i) {
+  return ee.Number(params.amp_m).add(ee.Number(params.amp_r).subtract(params.amp_m)
+    .multiply(ee.Number(i).divide(nPoints.subtract(1))));
+});
+
+var perfilWidth = perfilBase.map(function(f) {
+  var i = ee.Number(f.get('Transecto_ID')).subtract(1);
+  var x = ee.Number(f.get('Distancia_da_Boca_m'));
+  var ideal = wMouth.multiply(x.divide(convergenceLength).multiply(-1).exp());
+  return f.set({
+    Amplitudee_local_m: ee.Number(ampList.get(i)),
+    Largura_Ideal_m: ideal,
+    Largura_Excedente_m: ee.Number(f.get('Largura_m')).subtract(ideal)
+  });
+});
+
+// TP_local é armazenado explicitamente para preservar tp_temp do Python.
+var perfilLocal = perfilWidth.map(function(f) {
+  return f.set('TP_local_m3', ee.Number(f.get('Largura_m'))
+    .multiply(f.get('Amplitudee_local_m')).multiply(spacingEe));
+});
+var localPrismList = ee.List(perfilLocal.aggregate_array('TP_local_m3'));
+
+var nExcursion = halfTide.divide(spacingEe).round().max(1);
+var prismList = ee.List.sequence(0, nPoints.subtract(1)).map(function(i) {
+  i = ee.Number(i);
+  var end = i.add(nExcursion).min(nPoints);
+  var tidalVolume = ee.Number(localPrismList.slice(i, end).reduce(ee.Reducer.sum()));
+  return tidalVolume.multiply(2).add(qRiver.multiply(halfTide)); // tp de Python
+});
+
+// Continuity factor: (tp_i / tp_{i+1}) / (w_i / w_{i+1})
+var continuityList = ee.List.sequence(0, nPoints.subtract(1)).map(function(i) {
+  i = ee.Number(i);
+  var nxt = i.add(1).min(nPoints.subtract(1));
+  var tpI = ee.Number(prismList.get(i)).max(1e-6);
+  var tpN = ee.Number(prismList.get(nxt)).max(1e-6);
+  var wI  = ee.Number(widths.get(i)).max(1e-6);
+  var wN  = ee.Number(widths.get(nxt)).max(1e-6);
+  return tpI.divide(tpN).divide(wI.divide(wN));
+});
+var totalPrismList = ee.List.sequence(0, nPoints.subtract(1)).map(function(i) {
+  i = ee.Number(i);
+  var tidalVolume = ee.Number(localPrismList.slice(i, nPoints).reduce(ee.Reducer.sum()));
+  return tidalVolume.multiply(2).add(qRiver.multiply(halfTide)); // tp2 de Python
+});
+
+var hAvgRiver = ee.Number(0.33).multiply(qRiver.multiply(2).pow(0.35));
+var hCsaMouth = ee.Number(prismList.get(0)).multiply(0.13e-3).divide(wMouth);
+var hMaxMouth = ee.Number(ee.Algorithms.If(params.depth_measured === 1,
+  params.depth_mouth, ee.Number(params.s_m).multiply(hCsaMouth)));
+var hMaxRiver = ee.Number(ee.Algorithms.If(params.depth_measured === 1,
+  params.depth_river, ee.Number(params.s_r).multiply(hAvgRiver)));
+var r = ee.Number(params.r_and_z === 1 ? params.r_manual : 0.50);  //mudar o params.r_manual
+var transverseFractions = ee.List.sequence(0, params.hypsometry_nodes - 1).map(function(i) {
+  return ee.Number(i).divide(params.hypsometry_nodes - 1);
+});
+
+function listStats(values, minDepth, maxDepth, fallback) {
+  var selected = ee.List(values.map(function(value) {
+    value = ee.Number(value);
+    return ee.Algorithms.If(value.gt(minDepth).and(value.lte(maxDepth)), value, null);
+  })).removeAll([null]);
+  return ee.Dictionary({
+    count: selected.size(),
+    mean: ee.Number(ee.Algorithms.If(selected.size().gt(0), selected.reduce(ee.Reducer.mean()), fallback)),
+    max: ee.Number(ee.Algorithms.If(selected.size().gt(0), selected.reduce(ee.Reducer.max()), fallback))
+  });
+}
+
+var perfilFinal = perfilLocal.map(function(f) {
+  var i = ee.Number(f.get('Transecto_ID')).subtract(1);
+  var fraction = i.divide(nPoints.subtract(1));
+  var amplitude = ee.Number(ampList.get(i));
+  var width = ee.Number(f.get('Largura_m'));
+  var hMax = hMaxMouth.add(hMaxRiver.subtract(hMaxMouth).multiply(fraction));
+  var hypsRange = hMax.add(amplitude);
+  var z = ee.Number(ee.Algorithms.If(params.r_and_z === 1, params.z_manual,
+    ee.Number(1.4).multiply(ee.Number(f.get('Largura_Ideal_m')).divide(width).pow(1.2))));
+
+  // Perfil_cota_HWL_m = hyps - amp de Python; 0 corresponde à HWL e valores negativos indicam
+  // profundidade. Este cálculo reproduz a hipsometria de Strahler.
+  var cotaHwl = transverseFractions.map(function(position) {
+    position = ee.Number(position);
+    var normalized = r.divide(ee.Number(1).subtract(r))
+      .multiply(ee.Number(1).divide(ee.Number(1).subtract(r).multiply(position).add(r)).subtract(1).abs())
+      .pow(z);
+    return normalized.multiply(hypsRange).subtract(hypsRange);
+  });
+  var positiveDepth = ee.List(cotaHwl).map(function(value) { return ee.Number(value).multiply(-1); });
+  var high = listStats(positiveDepth, 0, amplitude, 0);
+  var low = listStats(positiveDepth, amplitude, amplitude.multiply(2), 0);
+  var shallow = listStats(positiveDepth, amplitude.multiply(2), amplitude.multiply(3), 0);
+  var deep = listStats(positiveDepth, amplitude.multiply(3), hypsRange, 0);
+  var nNodes = ee.Number(params.hypsometry_nodes);
+  var widthHigh = width.multiply(ee.Number(high.get('count'))).divide(nNodes);
+  var widthLow = width.multiply(ee.Number(low.get('count'))).divide(nNodes);
+  var widthShallow = width.multiply(ee.Number(shallow.get('count'))).divide(nNodes);
+  var widthDeep = width.multiply(ee.Number(deep.get('count'))).divide(nNodes);
+  var widthSub = widthShallow.add(widthDeep);
+  var hHigh = ee.Number(high.get('mean'));
+  var hLow = ee.Number(low.get('mean'));
+  var hShallow = ee.Number(shallow.get('mean'));
+  var hDeep = ee.Number(deep.get('mean'));
+  var hSub = ee.Number(ee.Algorithms.If(widthSub.gt(0),
+    hShallow.multiply(widthShallow).add(hDeep.multiply(widthDeep)).divide(widthSub), 0));
+
+  var prism = ee.Number(prismList.get(i));
+  var meanDepth = ee.Number(positiveDepth.reduce(ee.Reducer.mean())).max(0.01);
+  // u_trans do Python: velocidade obtida diretamente do prisma de maré.
+  // É preservada no CSV como diagnóstico, mas não é a série do gráfico geral
+  // de velocidades da rotina original.
+  var velocityFromPrism = prism.divide(width.multiply(meanDepth).multiply(halfTide));
+  var depthVelocityPeak = positiveDepth.map(function(d) {
+    return ee.Number(0.0983).add(ee.Number(d).max(1).log().divide(Math.LN10).multiply(0.9126));
+  });
+  var depthVelocityMean = ee.List(depthVelocityPeak).map(function(u) {
+    return ee.Number(u).multiply(ee.Number(1).subtract(amplitude.divide(ee.Number(params.amp_m).max(params.amp_r)).multiply(2 / Math.PI)));
+  });
+  var velocityPeak = ee.Number(depthVelocityPeak.reduce(ee.Reducer.max())).max(0);
+
+  function meanVelocityByZone(minDepth, maxDepth, velocities) {
+    var values = ee.List.sequence(0, nNodes.subtract(1)).map(function(k) {
+      var d = ee.Number(positiveDepth.get(k));
+      return ee.Algorithms.If(d.gt(minDepth).and(d.lte(maxDepth)), velocities.get(k), null);
+    }).removeAll([null]);
+    return ee.Number(ee.Algorithms.If(values.size().gt(0), values.reduce(ee.Reducer.mean()), 0));
+  }
+  function maxVelocityByZone(minDepth, maxDepth, velocities) {
+    var values = ee.List.sequence(0, nNodes.subtract(1)).map(function(k) {
+      var d = ee.Number(positiveDepth.get(k));
+      return ee.Algorithms.If(d.gt(minDepth).and(d.lte(maxDepth)), velocities.get(k), null);
+    }).removeAll([null]);
+    return ee.Number(ee.Algorithms.If(values.size().gt(0), values.reduce(ee.Reducer.max()), 0));
+  }
+
+  var barWidth = ee.Number(0.39).multiply(width.pow(0.92));
+  var braid = ee.Number(f.get('Largura_Excedente_m')).divide(barWidth).max(1);
+  var x = ee.Number(f.get('Distancia_da_Boca_m'));
+  // Salinidade longitudinal: as três formulações do código GEE são preservadas.
+  // O modelo de salinidade não utiliza as quatro entradas de maré removidas.
+  var salLinear = ee.Number(params.mouth_salinity).add(ee.Number(params.S_r)
+    .subtract(params.mouth_salinity).multiply(fraction));
+  var inundation = ee.Number(cotaHwl.map(function(z0) {
+    return ee.Number(0.5).add(ee.Number(z0).divide(amplitude).clamp(-1, 1).asin().divide(Math.PI));
+  }).reduce(ee.Reducer.mean()));
+  // Distribuição do tempo relativo de inundação ao longo dos nós
+  // duration = 0.5 - 0.5·sin(2π/(4·amp) · hyps)  na zona entremarés
+  // duration = 1                                 na zona submaré
+  var durationPerNode = ee.List.sequence(0, nNodes.subtract(1)).map(function(k) {
+    var z0   = ee.Number(cotaHwl.get(k));         // hyps abaixo da HWL (≤0)
+    var dep  = z0.multiply(-1);                   // profundidade positiva
+    var inSub = dep.gt(amplitude.multiply(2));    // submaré
+    var val   = ee.Number(0.5).subtract(
+      ee.Number(0.5).multiply(
+        ee.Number(2).multiply(Math.PI)
+          .divide(ee.Number(4).multiply(amplitude))
+          .multiply(z0)
+          .sin()
+      )
+    );
+    return ee.Algorithms.If(inSub, 1, val.clamp(0, 1));
+  });
+  return f.set({
+    Fator_de_Continuidade: ee.Number(continuityList.get(i)),
+    Prisma_de_Mare_m3: prism, Prisma_Total_m3: ee.Number(totalPrismList.get(i)),
+    CSA_m2: prism.multiply(0.13e-3), Profundidade_abs: prism.multiply(0.13e-3).divide(width),
+    Profundidade_media_m: meanDepth, Profundidade_max_m: hMax,
+    Batimetria: meanDepth.multiply(-1), Elevacao_do_fundo: meanDepth.multiply(-1),
+    Parametro_z: z, Largura_da_Barra_m: barWidth, Indice_de_Entrelacamento: braid,
+    Largura_Entremare_Alta_m: widthHigh, Largura_Entremare_Baixa_m: widthLow,
+    Largura_Submare_Rasa_m: widthShallow, Largura_Submare_Profunda_m: widthDeep, Largura_Submare_Total_m: widthSub,
+    Largura_Entremare_Alta_rel: widthHigh.divide(width), Largura_Entremare_Baixa_rel: widthLow.divide(width),
+    Largura_Submare_rel: widthSub.divide(width),
+    Profundidade_Entremare_Alta_m: hHigh, Profundidade_Entremare_Baixa_m: hLow, Profundidade_Submare_Rasa_m: hShallow,
+    Profundidade_Submare_Profunda_m: hDeep, Profundidade_Submare_Total_m: hSub,
+    // Equivalentes exatos das três séries do gráfico Python:
+    // u_h_trans2, u_h_max_new e u_h_max_new2, respectivamente.
+    Velocidade_media_m_s: ee.Number(depthVelocityMean.reduce(ee.Reducer.mean())),
+    Velocidade_max_m_s: ee.Number(depthVelocityPeak.reduce(ee.Reducer.mean())),
+    Velocidade_pico_m_s: velocityPeak,
+    Velocidade_prisma_media_m_s: velocityFromPrism,
+    Velocidade_reg_media_m_s: ee.Number(depthVelocityMean.reduce(ee.Reducer.mean())),
+    Velocidade_reg_pico_m_s: velocityPeak,
+    vel_entremare_alta_media: meanVelocityByZone(0, amplitude, depthVelocityMean),
+    vel_entremare_alta_max: maxVelocityByZone(0, amplitude, depthVelocityPeak),
+    vel_entremare_baixa_media: meanVelocityByZone(amplitude, amplitude.multiply(2), depthVelocityMean),
+    vel_entremare_baixa_max: maxVelocityByZone(amplitude, amplitude.multiply(2), depthVelocityPeak),
+    vel_submare_rasa_media: meanVelocityByZone(amplitude.multiply(2), amplitude.multiply(3), depthVelocityMean),
+    vel_submare_rasa_max: maxVelocityByZone(amplitude.multiply(2), amplitude.multiply(3), depthVelocityPeak),
+    vel_submare_profunda_media: meanVelocityByZone(amplitude.multiply(3), hypsRange, depthVelocityMean),
+    vel_submare_profunda_max: maxVelocityByZone(amplitude.multiply(3), hypsRange, depthVelocityPeak),
+    vel_submare_media: meanVelocityByZone(amplitude.multiply(2), hypsRange, depthVelocityMean),
+    vel_submare_max:  maxVelocityByZone(amplitude.multiply(2), hypsRange, depthVelocityPeak),
+    Salinidade_Brockway: salLinear, Salinidade_Savenije: salLinear, Salinidade_Gisen: salLinear, Salinidade_Media: salLinear,
+    Tempo_de_Inundacao_rel: inundation,
+    Perfil_cota_HWL_m: cotaHwl, Perfil_velocidade_reg_media_m_s: depthVelocityMean,
+    Perfil_tempo_inundacao_rel: durationPerNode,
+    Perfil_velocidade_reg_pico_m_s: depthVelocityPeak
+  });
+}).map(function(f) {
+  // Equivalente a tp_d no Python: soma, ao longo da seção, de
+  // profundidade × velocidade prevista pela profundidade × tempo.
+  // Como o perfil no GEE tem nós normalizados, Largura_m/nós representa dx.
+  var profundidadesPerfil = ee.List(f.get('Perfil_cota_HWL_m'));
+  var velocidadesPerfil = ee.List(f.get('Perfil_velocidade_reg_media_m_s'));
+  var prismaPrevisto = ee.Number(profundidadesPerfil.zip(velocidadesPerfil)
+    .map(function(par) {
+      par = ee.List(par);
+      return ee.Number(par.get(0)).multiply(-1).multiply(ee.Number(par.get(1)));
+    }).reduce(ee.Reducer.sum()))
+    .multiply(ee.Number(f.get('Largura_m')))
+    .divide(ee.Number(params.hypsometry_nodes))
+    .multiply(halfTide);
+
+  return f.set({
+    Prisma_Previsto_Velocidade_Profundidade_Tempo_m3: prismaPrevisto,
+    Largura_Acum_Entremare_Alta_m: f.get('Largura_Entremare_Alta_m'),
+    Largura_Acum_Entremare_Baixa_m: ee.Number(f.get('Largura_Entremare_Alta_m')).add(f.get('Largura_Entremare_Baixa_m')),
+    Largura_Acum_Submare_Total_m: ee.Number(f.get('Largura_Entremare_Alta_m')).add(f.get('Largura_Entremare_Baixa_m')).add(f.get('Largura_Submare_Total_m')),
+    Profundidade_Acum_Entremare_Alta_m: f.get('Profundidade_Entremare_Alta_m'),
+    Profundidade_Acum_Entremare_Baixa_m: ee.Number(f.get('Profundidade_Entremare_Alta_m')).add(f.get('Profundidade_Entremare_Baixa_m')),
+    Profundidade_Acum_Submare_Total_m: ee.Number(f.get('Profundidade_Entremare_Alta_m')).add(f.get('Profundidade_Entremare_Baixa_m')).add(f.get('Profundidade_Submare_Total_m'))
+  });
+});
+
+// Salinidade: mesma estrutura de Brockway (2006), Savenije (1993) e
+// Gisen et al. (2015) do script Python. É calculada em uma segunda etapa
+// pois Gisen necessita da razão de armazenamento do transecto da boca.
+var firstProfile = ee.Feature(perfilFinal.first());
+var lastProfile = ee.Feature(perfilFinal.sort('Transecto_ID', false).first());
+var tenPercent = nPoints.multiply(0.10).round().max(1);
+var widthRiver10 = ee.Number(widths.slice(nPoints.subtract(tenPercent)).reduce(ee.Reducer.min()));
+var a0 = ee.Number(firstProfile.get('CSA_m2')).max(1e-6);
+var hAvgMouth = hCsaMouth.max(0.01);
+var la = totalLengthM.multiply(-1).divide(hAvgRiver.multiply(widthRiver10).divide(a0).log());
+var betaBrock = hAvgRiver.multiply(ee.Number(lastProfile.get('Largura_m'))).divide(a0).log()
+  .multiply(-1).divide(totalLengthM);
+var tidalRangeMean = ee.Number(ampList.reduce(ee.Reducer.mean())).multiply(2);
+var kx = qRiver.multiply(0.28).add(tidalRangeMean.multiply(13));
+var v0 = ee.Number(firstProfile.get('Velocidade_pico_m_s')).max(0.01);
+var estuaryN = qRiver.multiply(halfTide).divide(ee.Number(prismList.get(0)).max(1e-6));
+var froude = ee.Number(params.rho_1).multiply(v0.pow(2)).divide(
+  ee.Number(params.rho_0).subtract(params.rho_1).abs().multiply(params.g).multiply(hAvgMouth)).max(1e-6);
+var richardson = estuaryN.divide(froude).max(1e-6);
+var excursion = ee.Number(1.080).multiply(v0).multiply(halfTide).divide(Math.PI);
+var d0Sav = ee.Number(220).multiply(Math.sqrt(40)).multiply(hAvgMouth).divide(la.abs().max(1e-6))
+  .multiply(richardson.sqrt()).multiply(v0).multiply(excursion).max(1e-6);
+var trMouth = ee.Number(params.amp_m).multiply(2);
+var kSav = ee.Number(0.16e-6).multiply(hAvgMouth.pow(0.69).multiply(ee.Number(params.g).pow(1.12))
+  .multiply(halfTide.pow(2.24))).divide(trMouth.pow(0.59).multiply(convergenceLength.abs().pow(1.1))
+  .multiply(wMouth.pow(0.13))).min(1).max(1e-6);
+var betaSav = kSav.multiply(la).multiply(qRiver).divide(d0Sav.multiply(a0));
+var rs = ee.Number(firstProfile.get('Largura_Entremare_Alta_m')).add(firstProfile.get('Largura_Entremare_Baixa_m'))
+  .divide(ee.Number(firstProfile.get('Largura_Submare_Total_m')).max(1e-6));
+var d0Gis = ee.Number(1400).multiply(hAvgMouth).divide(la.abs().max(1e-6))
+  .multiply(richardson.sqrt()).multiply(v0).multiply(excursion).max(1e-6);
+var kGis = ee.Number(151.35e-6).multiply(ee.Number(params.w_r2).pow(0.3).multiply(trMouth.pow(0.13))
+  .multiply(halfTide.pow(0.97))).divide(wMouth.pow(0.30).multiply(ee.Number(42).pow(0.18))
+  .multiply(v0.pow(0.71)).multiply(convergenceLength.abs().pow(0.11)).multiply(hAvgMouth.pow(-0.15))
+  .multiply(rs.pow(0.84))).min(1).max(1e-6);
+var betaGis = kGis.multiply(la).multiply(qRiver).divide(d0Gis.multiply(a0));
+
+perfilFinal = perfilFinal.map(function(f) {
+  var x = ee.Number(f.get('Distancia_da_Boca_m'));
+  var salBrock = ee.Number(params.mouth_salinity).multiply(
+    qRiver.divide(betaBrock.multiply(kx).multiply(a0)).multiply(betaBrock.multiply(x).exp().subtract(1)).multiply(-1).exp());
+  var savTerm = ee.Number(1).subtract(betaSav.multiply(x.divide(la).exp().subtract(1)));
+  var gisTerm = ee.Number(1).subtract(betaGis.multiply(x.divide(la).exp().subtract(1)));
+  var salSav = ee.Number(ee.Algorithms.If(savTerm.gt(0),
+    ee.Number(params.mouth_salinity).subtract(params.S_r).multiply(savTerm.pow(ee.Number(1).divide(kSav))).add(params.S_r), params.S_r));
+  var salGis = ee.Number(ee.Algorithms.If(gisTerm.gt(0),
+    ee.Number(params.mouth_salinity).subtract(params.S_r).multiply(gisTerm.pow(ee.Number(1).divide(kGis))).add(params.S_r), params.S_r));
+  return f.set({
+    Salinidade_Brockway: salBrock.max(params.S_r).min(params.mouth_salinity),
+    Salinidade_Savenije: salSav.max(params.S_r).min(params.mouth_salinity),
+    Salinidade_Gisen: salGis.max(params.S_r).min(params.mouth_salinity),
+    Salinidade_Media: salSav.add(salGis).divide(2).max(params.S_r).min(params.mouth_salinity)
+  });
+});
+
+// -----------------------------------------------------------------------------
+// 4. VISUALIZAÇÃO E GRÁFICOS
+// -----------------------------------------------------------------------------
+Map.centerObject(aoi, 11);
+Map.addLayer(talwegLine, {color: 'ff0000', width: 3}, 'Talweg');
+Map.addLayer(transectasFc, {color: '00cc66', width: 1}, 'Transectos');
+
+
+var chartData = perfilFinal.sort('Transecto_ID');
+function lineChart(title, properties, yTitle, colors, invertY, labels, dash, yAxisFormat) {
+  var series = {};
+  properties.forEach(function(p, i) {
+    series[i] = {labelInLegend: labels[i], lineWidth: 2,
+      lineDashStyle: dash && dash[i] ? dash[i] : 'solid'};
+  });
+  return ui.Chart.feature.byFeature(chartData, 'Distancia_km', properties)
+    .setChartType('LineChart').setOptions({
+      title: title, hAxis: {title: 'Distância à boca (km)'},
+      vAxis: {title: yTitle, direction: invertY ? -1 : 1, format: yAxisFormat || 'decimal'}, colors: colors,
+      series: series, pointSize: 2, interpolateNulls: true, legend: {position: 'top'}
+    });
+}
+function areaChart(title, properties, yTitle, colors, labels, invertY) {
+  var series = {};
+  properties.forEach(function(p, i) { series[i] = {labelInLegend: labels[i]}; });
+  return ui.Chart.feature.byFeature(chartData, 'Distancia_km', properties)
+    .setChartType('AreaChart').setOptions({
+      title: title, hAxis: {title: 'Distância à boca (km)'},
+      vAxis: {title: yTitle, direction: invertY ? -1 : 1}, colors: colors,
+      isStacked: true, series: series, pointSize: 0, legend: {position: 'top'}
+    });
+}
+
+print('Parâmetros', params);
+print('Comprimento do talvegue (km)', totalLengthM.divide(1000));
+print('Número de transectos', perfilFinal.size());
+print(lineChart('Largura do Estuário', ['Largura_m', 'Largura_Ideal_m'], 'Largura (m)',
+  ['1f77b4', 'ff7f0e'], false, ['Largura estimada por máscara de água', 'Largura: Leuven et al. (2018)']));
+
+print(lineChart('Largura da Barra', ['Largura_da_Barra_m'], 'Largura da barra (m)',
+  ['1f77b4'], false, ['Largura da barra (m)']));
+
+print(lineChart('Índice de Entrelaçamento', ['Indice_de_Entrelacamento'], 'Índice de entrelaçamento (-)',
+  ['1f77b4'], false, ['Índice de entrelaçamento (-)']));
+
+print(lineChart('Prisma de Maré',
+  ['Prisma_de_Mare_m3', 'Prisma_Total_m3', 'Prisma_Previsto_Velocidade_Profundidade_Tempo_m3'],
+  'Prisma de maré (m³)', ['#ff7f0e', '#1f77b4', '#2ca02c'], false,
+  ['Área × amplitude — excursão (tp)', 'Área × amplitude — bacia total (tp2)',
+   'Velocidade prevista × profundidade × tempo (tp_d)'], null, '0.00E0'));
+
+print(lineChart('Salinidade', ['Salinidade_Brockway', 'Salinidade_Savenije', 'Salinidade_Gisen', 'Salinidade_Media'], 'Salinidade (ppt)',
+  ['6baed6', '2171b5', '74c476', '006d2c'], false, ['Brockway et al., 2006', 'Savenije, 1993', 'Gisen et al., 2015', 'Média de Gisen et al. & Savenije']));
+
+print(lineChart('Velocidade do Escoamento', ['Velocidade_media_m_s', 'Velocidade_max_m_s', 'Velocidade_pico_m_s'], 'Velocidade do escoamento (m/s)',
+  ['blue', 'orange', 'green'], false, ['Média transversal da velocidade prevista', 'Média transversal da velocidade máxima prevista', 'Velocidade máxima prevista por transecto']));
+
+print(areaChart('Largura cumulativa das diferentes áreas',
+  ['Largura_Acum_Entremare_Alta_m', 'Largura_Acum_Entremare_Baixa_m', 'Largura_Acum_Submare_Total_m'],
+  'Largura (m)', ['green', '#FFDB58', 'cyan'],
+  ['Entremarés alta', 'Entremarés baixa', 'Submaré'], false));
+
+
+print(lineChart('Largura relativa das diferentes áreas', ['Largura_Entremare_Alta_rel'], 'Largura relativa (-)',
+  ['green'], false, ['Entremarés alta']));
+
+print(lineChart('Largura relativa das diferentes áreas', ['Largura_Entremare_Baixa_rel'], 'Largura relativa (-)',
+  ['#FFDB58'], false, ['Entremarés baixa']));
+
+print(lineChart('Largura relativa das diferentes áreas', ['Largura_Submare_rel'], 'Largura relativa (-)',
+  ['cyan'], false, ['Submaré']));
+
+print(areaChart('Profundidade cumulativa das diferentes áreas',
+  ['Profundidade_Acum_Entremare_Alta_m', 'Profundidade_Acum_Entremare_Baixa_m', 'Profundidade_Acum_Submare_Total_m'],
+  'Profundidade (m)', ['green', '#FFDB58', 'cyan'],
+  ['Entremarés alta', 'Entremarés baixa', 'Submaré'], true));
+
+print(lineChart('Profundidade das diferentes áreas', ['Profundidade_Acum_Entremare_Alta_m'],
+  'Profundidade (m)', ['green'], true, ['Entremarés alta']));
+
+print(lineChart('Profundidade das diferentes áreas', ['Profundidade_Acum_Entremare_Baixa_m'],
+  'Profundidade (m)', ['#FFDB58'], true, ['Entremarés baixa']));
+
+print(lineChart('Profundidade das diferentes áreas', ['Profundidade_Acum_Submare_Total_m'],
+  'Profundidade (m)', ['cyan'], true, ['Submaré']));
+
+
+print(lineChart('Velocidade: entremarés alta', ['vel_entremare_alta_max', 'vel_entremare_alta_media'],
+  'Velocidades médias do escoamento (m/s)', ['green', 'green'], false, ['Máxima', 'Média'], [null, [4, 4]]));
+
+print(lineChart('Velocidade: entremarés baixa', ['vel_entremare_baixa_max', 'vel_entremare_baixa_media'],
+  'Velocidades médias do escoamento (m/s)', ['#FFDB58', '#FFDB58'], false, ['Máxima', 'Média'],[null, [4, 4]]));
+print(lineChart('Velocidade: submaré total', ['vel_submare_max', 'vel_submare_media'],
+  'Velocidades médias do escoamento (m/s)', ['cyan', 'cyan'], false, ['Máxima', 'Média'], [null, [4, 4]]));
+print(lineChart('Velocidade: submaré rasa', ['vel_submare_rasa_max', 'vel_submare_rasa_media'],
+  'Velocidades médias do escoamento (m/s)', ['blue', 'blue'], false, ['Máxima', 'Média'], [null, [4, 4]]));
+
+print(lineChart('Velocidade: submaré profunda', ['vel_submare_profunda_max', 'vel_submare_profunda_media'],
+  'Velocidades médias do escoamento (m/s)', ['black', 'black'], false, ['Máxima', 'Média'], [null, [4, 4]]));
+
+// =============================================================================
+// PERFIL TRANSVERSAL — hipsometria + velocidade (eixo X = largura real)
+// Mude TRANSECTO_ID
+// =============================================================================
+var TRANSECTO_ID = 403;    // <<< troque aqui
+
+var selected = ee.Feature(
+  perfilFinal.filter(ee.Filter.eq('Transecto_ID', TRANSECTO_ID)).first()
+);
+
+// --- Metadados para títulos ---
+var larguraM = ee.Number(selected.get('Largura_m')).getInfo();
+var distKm   = ee.Number(selected.get('Distancia_km')).getInfo();
+var ampLocal = ee.Number(selected.get('Amplitudee_local_m')).getInfo();
+var hMaxM    = ee.Number(selected.get('Profundidade_max_m')).getInfo();
+var zParam   = ee.Number(selected.get('Parametro_z')).getInfo();
+
+var tituloBase =
+  'Transecto ' + TRANSECTO_ID +
+  '  —  ' + distKm.toFixed(2) + ' km da boca' +
+  '  —  largura ' + larguraM.toFixed(0) + ' m' +
+  '  —  amp ' + ampLocal.toFixed(2) + ' m' +
+  '  —  h_máx ' + hMaxM.toFixed(1) + ' m' +
+  '  —  z ' + zParam.toFixed(2);
+
+// --- Profundidade e velocidades (listas vindas do perfilFinal) ---
+var profile = ee.List(selected.get('Perfil_cota_HWL_m'));               // ≤ 0
+var velMean = ee.List(selected.get('Perfil_velocidade_reg_media_m_s'));
+var velPeak = ee.List(selected.get('Perfil_velocidade_reg_pico_m_s'));
+var nPts    = ee.Number(profile.size());
+
+// --- >>> Aqui está o truque: 1 nó = 1 Feature com todas as colunas <<< ---
+var nodesTable = ee.FeatureCollection(ee.List.sequence(0, nPts.subtract(1)).map(function(k) {
+  k = ee.Number(k);
+  var frac  = k.divide(nPts.subtract(1));                    // 0 → 1
+  var x_m   = frac.multiply(ee.Number(selected.get('Largura_m')));   // 0 → Largura_m
+  return ee.Feature(null, {
+    'Largura_m':       x_m,
+    'Profundidade_m':  ee.Number(profile.get(k)).multiply(-1),  // positiva abaixo da HWL
+    'Vel_media_m_s':   velMean.get(k),
+    'Vel_pico_m_s':    velPeak.get(k)
+  });
+}));
+
+// -----------------------------------------------------------------------------
+// GRÁFICO 1 — Hipsometria (área preenchida, eixo X = largura real)
+// -----------------------------------------------------------------------------
+var chartHyp = ui.Chart.feature.byFeature({
+    features:  nodesTable,
+    xProperty: 'Largura_m',
+    yProperties: ['Profundidade_m']
+  })
+  .setChartType('LineChart')
+  .setOptions({
+    title: tituloBase + '   |   hipsometria',
+    titleTextStyle: {fontSize: 13, bold: true, color: '#1a1a1a'},
+    hAxis: {
+      title: 'Largura transversal (m)',
+      titleTextStyle: {italic: false, color: '#333', fontSize: 12},
+      gridlines: {color: '#ececec', count: 10},
+      minorGridlines: {color: '#f5f5f5', count: 4},
+      textStyle: {color: '#444'},
+      format: '0'
+    },
+    vAxis: {
+      title: 'Profundidade abaixo da HWL (m)',
+      titleTextStyle: {italic: false, color: '#333', fontSize: 12},
+      direction: -1,
+      gridlines: {color: '#ececec'},
+      textStyle: {color: '#444'}
+    },
+    colors: ['#21918c'],
+    areaOpacity: 0.35,
+    lineWidth: 2.5,
+    pointSize: 0,
+    legend: {position: 'none'},
+    chartArea: {left: 75, top: 55, width: '78%', height: '68%'},
+    backgroundColor: {fill: '#ffffff', stroke: '#d0d0d0', strokeWidth: 1}
+  });
+
+print(chartHyp);
+
+// -----------------------------------------------------------------------------
+// GRÁFICO 2 — Velocidade (média sólida + pico tracejado, eixo X = largura real)
+// -----------------------------------------------------------------------------
+var chartVel = ui.Chart.feature.byFeature({
+    features:  nodesTable,
+    xProperty: 'Largura_m',
+    yProperties: ['Vel_media_m_s', 'Vel_pico_m_s']
+  })
+  .setChartType('LineChart')
+  .setOptions({
+    title: tituloBase + '   |   velocidade por nó',
+    titleTextStyle: {fontSize: 13, bold: true, color: '#1a1a1a'},
+    hAxis: {
+      title: 'Largura transversal (m)',
+      titleTextStyle: {italic: false, color: '#333', fontSize: 12},
+      gridlines: {color: '#ececec', count: 10},
+      minorGridlines: {color: '#f5f5f5', count: 4},
+      textStyle: {color: '#444'},
+      format: '0'
+    },
+    vAxis: {
+      title: 'Velocidade (m/s)',
+      titleTextStyle: {italic: false, color: '#333', fontSize: 12},
+      gridlines: {color: '#ececec'},
+      textStyle: {color: '#444'},
+      viewWindow: {min: 0}
+    },
+    colors: ['#1f77b4', '#d62728'],
+    series: {
+      0: {labelInLegend: 'Média (regressão h)', lineWidth: 2.5, pointSize: 0},
+      1: {labelInLegend: 'Pico (regressão h)',  lineWidth: 2.5, pointSize: 0,
+          lineDashStyle: [5, 4]}
+    },
+    legend: {
+      position: 'top',
+      alignment: 'center',
+      textStyle: {fontSize: 11, color: '#333'}
+    },
+    chartArea: {left: 75, top: 65, width: '78%', height: '62%'},
+    backgroundColor: {fill: '#ffffff', stroke: '#d0d0d0', strokeWidth: 1},
+    interpolateNulls: true
+  });
+
+print(chartVel);
+
+// -----------------------------------------------------------------------------
+// 5. EXPORTAÇÃO: perfil longitudinal (CSV) e transectos (SHP)
+// -----------------------------------------------------------------------------
+Export.table.toDrive({
+  collection: perfilFinal, description: 'Perfil_Leuven_Babitonga_PTBR', fileFormat: 'CSV'
+});
+//Export.table.toDrive({
+//  collection: perfilFinal,
+//  description: 'Perfil_Leuven_Babitonga',
+//  fileFormat: 'CSV',
+//  selectors: ['Transecto_ID',
+//    'Distancia_km',
+//    'Largura_m',
+//    'Largura_da_Barra_m',
+//    'Largura_Entremare_Alta_m',
+//    'Largura_Entremare_Baixa_m',
+//    'Largura_Submare_Total_m',
+//    'Largura_Submare_Rasa_m',
+//    'Largura_Submare_Profunda_m',
+//    'Profundidade_Entremare_Alta_m',
+//    'Profundidade_Entremare_Baixa_m',
+//    'Profundidade_Submare_Total_m',
+//    'Profundidade_Submare_Rasa_m',
+//    'Profundidade_Submare_Profunda_m',
+//    'vel_entremare_alta_max',
+//    'vel_entremare_alta_media',
+//    'vel_entremare_baixa_max',
+//    'vel_entremare_baixa_media',
+//    'vel_submare_max',
+//    'vel_submare_media',
+//    'vel_submare_rasa_max',
+//    'vel_submare_rasa_media',
+//    'vel_submare_profunda_max',
+//    'vel_submare_profunda_media',
+//    'Salinidade_Media',
+//    'Fator_de_Continuidade',
+//    'Prisma_Total_m3',
+//    'Prisma_de_Mare_m3',
+//    'Prisma_Previsto_Velocidade_Profundidade_Tempo_m3',
+//    'Salinidade_Savenije',
+//    'Salinidade_Gisen',
+//    'Salinidade_Brockway'
+//  ]
+//});
+
+Export.table.toDrive({
+  collection: transectasFc, description: 'Transectos_Babitonga', fileFormat: 'SHP'
+});
+
