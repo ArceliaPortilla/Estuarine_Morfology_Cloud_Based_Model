@@ -1,5 +1,5 @@
 # Estuarine_Morfology_Cloud_Based_Model
-This Google Earth Engine (GEE) routine estimates the longitudinal geometry of an estuary, channel width, tidal prism, hypsometric profiles, synthetic bathymetry, flow velocities, and salinity. The implementation was adapted from the Python routine based on Leuven et al. (2018), and Strahler’s (1952) hypsometry.
+Esta rotina do Google Earth Engine (GEE) estima a geometria longitudinal de um estuário, a largura do canal, o prisma de maré, perfis hipsométricos, batimetria sintética, velocidades de escoamento e salinidade. A implementação foi adaptada da rotina Python baseada em Leuven et al. (2018), Brockway (2006), Savenije (1993), Gisen et al. (2015) e na hipsometria de Strahler (1952).
 ##  Sumário
 
 - [1. Objetivo](#1-objetivo)
