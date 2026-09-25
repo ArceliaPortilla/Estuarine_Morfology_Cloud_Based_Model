@@ -1,5 +1,7 @@
 # Rotina de Geração de Gráficos — Estuarine Morphology Estimator
+Documentação técnica
 
+Autora: Msc. Arcelia Portilla Diaz
 ## Descrição
 Rotina auxiliar em Python 3 (Google Colab) para pós-processamento e visualização de variáveis hidrodinâmicas e morfológicas do modelo **Estuarine Morphology Estimator**. Converte os perfis transversais exportados pelo Google Earth Engine (GEE) em matrizes 2D e gera mapas de contorno simétricos.
 
